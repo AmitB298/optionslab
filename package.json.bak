@@ -1,0 +1,17 @@
+{
+  "name": "optionslab",
+  "version": "1.0.0",
+  "main": "electron/main.ts",
+  "private": true,
+  "scripts": {
+    "start": "ts-node -T electron/main.ts"
+  },
+  "dependencies": {
+    "duckdb": "^1.4.2",
+    "electron": "^25.0.0"
+  },
+  "devDependencies": {
+    "ts-node": "^10.0.0",
+    "typescript": "^5.0.0"
+  }
+}

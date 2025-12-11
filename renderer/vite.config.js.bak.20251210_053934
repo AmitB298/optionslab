@@ -1,0 +1,8 @@
+import { defineConfig } from "vite";
+export default defineConfig({
+  server: {
+    host: "localhost",   // <- explicitly localhost (IPv4 & IPv6 name resolution)
+    port: 5173,
+    strictPort: true
+  }
+});

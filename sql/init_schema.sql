@@ -1,0 +1,9 @@
+PRAGMA journal_mode = WAL;
+
+CREATE TABLE IF NOT EXISTS ticks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  symbol TEXT,
+  price REAL,
+  size INTEGER,
+  ts INTEGER
+);

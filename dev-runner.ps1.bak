@@ -1,0 +1,252 @@
+<#
+  dev-runner.ps1
+  Usage: powershell -ExecutionPolicy Bypass -File .\dev-runner.ps1
+  Purpose: Start renderer (Vite) + compile electron TS + start electron, tail logs, check DB.
+  Place this file in your project root (D:\optionslab) and run with elevated or normal shell.
+#>
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+# ---------- Config ----------
+$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $root) { $root = (Get-Location).Path }
+Write-Host "[dev-runner] project root: $root"
+
+$rendererDir = Join-Path $root 'renderer'
+$logsDir     = Join-Path $root 'logs'
+$dataDir     = Join-Path $root 'data'
+$electronLog = Join-Path $logsDir 'electron.log'
+$viteLog     = Join-Path $logsDir 'vite.log'
+$dbDuck      = Join-Path $dataDir 'trading.duckdb'
+$dbSqlite    = Join-Path $dataDir 'trading.db'
+$rendererUrl = 'http://localhost:5173'    # vite default; dev-runner will detect alternate port if vite shifts
+
+# Make sure directories exist
+New-Item -ItemType Directory -Force -Path $logsDir | Out-Null
+New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+
+# ---------- Helpers ----------
+function Write-Header($s){
+  Write-Host "===================================================="
+  Write-Host $s
+  Write-Host "===================================================="
+}
+
+function Wait-For-Url([string]$url, [int]$timeoutSeconds=60) {
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  while ($sw.Elapsed.TotalSeconds -lt $timeoutSeconds) {
+    try {
+      $r = Invoke-WebRequest -Uri $url -UseBasicParsing -Method GET -TimeoutSec 2 -ErrorAction Stop
+      if ($r.StatusCode -ge 200 -and $r.StatusCode -lt 400) {
+        return $true
+      }
+    } catch {
+      Start-Sleep -Milliseconds 300
+    }
+  }
+  return $false
+}
+
+# Return array of last lines (always an array), safe for empty file
+function Get-LastLines([string]$file, [int]$n=40) {
+  if (-not (Test-Path $file)) { return @() }
+  try {
+    $lines = Get-Content -Path $file -Tail $n -ErrorAction Stop
+    # ensure always an array
+    if ($null -eq $lines) { return @() }
+    if ($lines -is [string]) { return ,$lines } else { return $lines }
+  } catch {
+    return @()
+  }
+}
+
+# Query DB row count using Node (DuckDB or sqlite). This writes a temporary node script and runs it.
+function Get-DB-RowCount {
+  param()
+  $node = Get-Command node -ErrorAction SilentlyContinue
+  if (-not $node) {
+    Write-Host "[db-check] node not found in PATH — cannot query DB automatically."
+    return $null
+  }
+
+  if (Test-Path $dbDuck) {
+    $tmp = Join-Path $env:TEMP "query-duck-$(Get-Random).js"
+    $js = @"
+const duckdb = require('duckdb');
+const db = new duckdb.Database('$dbDuck'.replace(/\\\\/g,'\\\\\\\\'));
+const c = db.connect();
+c.all("SELECT count(*) as cnt FROM ticks", function(err, rows) {
+  if (err) { console.error('ERR', err.toString()); process.exit(2); }
+  console.log(rows && rows[0] ? rows[0].cnt : 0);
+  process.exit(0);
+});
+"@
+    $js | Out-File -FilePath $tmp -Encoding UTF8 -Force
+    try {
+      $out = node $tmp 2>&1
+      Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+      if ($LASTEXITCODE -ne 0) { Write-Host "[db-check][duckdb] node script failed: $out"; return $null }
+      $num = $out | Select-String -Pattern '\d+' | ForEach-Object { $_.Matches[0].Value } | Select-Object -First 1
+      return [int]$num
+    } catch {
+      Write-Host "[db-check] duckdb query error: $_"
+      return $null
+    }
+  } elseif (Test-Path $dbSqlite) {
+    # Try sqlite3 CLI if installed first
+    $sqlite3 = Get-Command sqlite3 -ErrorAction SilentlyContinue
+    if ($sqlite3) {
+      try {
+        $cmd = "SELECT COUNT(*) FROM ticks;"
+        $out = & sqlite3 $dbSqlite $cmd
+        return [int]$out
+      } catch {
+        Write-Host "[db-check] sqlite3 CLI query failed: $_"
+      }
+    }
+    # Fallback to small Node script using better-sqlite3 if present (but we removed it)
+    Write-Host "[db-check] sqlite DB exists but sqlite3 CLI missing — install sqlite3 or use duckdb."
+    return $null
+  } else {
+    return $null
+  }
+}
+
+# ---------- Ensure renderer TS config (fixes JSX/esbuild error) ----------
+Write-Header "Ensuring renderer tsconfig and React types"
+
+$rendererTsPath = Join-Path $rendererDir 'tsconfig.json'
+if (-not (Test-Path $rendererTsPath)) {
+  Write-Host "[renderer-config] writing $rendererTsPath"
+  $rendererTs = @{
+    compilerOptions = @{
+      target = "ES2020"
+      module = "ESNext"
+      jsx = "react-jsx"
+      moduleResolution = "bundler"
+      esModuleInterop = $true
+      skipLibCheck = $true
+      resolveJsonModule = $true
+      types = @("vite/client")
+    }
+    include = @("src/**/*.ts","src/**/*.tsx","src/**/*.jsx","src/**/*.js")
+  } | ConvertTo-Json -Depth 6
+  $rendererTs | Out-File -FilePath $rendererTsPath -Encoding utf8 -Force
+  Write-Host "[renderer-config] renderer/tsconfig.json created."
+} else {
+  Write-Host "[renderer-config] renderer/tsconfig.json already exists — skipping."
+}
+
+# Ensure @types installed in renderer
+Push-Location $rendererDir
+try {
+  Write-Host "[renderer] making sure @types/react & @types/react-dom are installed (dev)."
+  npm install --no-audit --no-fund --save-dev @types/react @types/react-dom | Out-Null
+} catch {
+  Write-Host "[renderer] npm types install failed: $_"
+}
+Pop-Location
+
+# ---------- Start renderer (vite) in a new terminal ----------
+Write-Header "Starting renderer (Vite) in new terminal"
+
+$startRendererCmd = "cd `"$rendererDir`" ; npm run dev 2>&1 | Tee-Object -FilePath `"$viteLog`""
+# Start new powershell window for renderer so it remains interactive
+Start-Process -FilePath pwsh -ArgumentList "-NoExit","-NoProfile","-Command",$startRendererCmd -WindowStyle Normal
+Write-Host "[renderer] renderer launched in new terminal, logs -> $viteLog"
+
+# Wait for Vite to be reachable on any port it starts on (try 5173..5177)
+$reachable = $false
+for ($p=5173; $p -le 5177; $p++) {
+  $probe = "http://localhost:$p/"
+  Write-Host "[renderer] probing $probe ..."
+  if (Wait-For-Url -url $probe -timeoutSeconds 6) {
+    $rendererUrl = $probe.TrimEnd('/')
+    $reachable = $true
+    Write-Host "[renderer] reached renderer at $rendererUrl"
+    break
+  }
+}
+if (-not $reachable) {
+  Write-Host "[renderer] renderer did not become reachable within probe list. Check $viteLog"
+  # do not exit; we continue because vite might start slower
+}
+
+# ---------- Compile Electron TypeScript ----------
+Write-Header "Compiling Electron TypeScript"
+
+$tsconfigElectron = Join-Path $root 'tsconfig.electron.json'
+if (-not (Test-Path $tsconfigElectron)) {
+  Write-Host "[tsc] creating tsconfig.electron.json (safe defaults)"
+  $json = @{
+    extends = "./tsconfig.json"
+    compilerOptions = @{
+      outDir = "dist"
+      module = "CommonJS"
+      target = "ES2020"
+      noImplicitAny = $false
+      skipLibCheck = $true
+      moduleResolution = "node"
+      esModuleInterop = $true
+      resolveJsonModule = $true
+      types = @("node")
+    }
+    include = @("electron/**/*","sql/**/*")
+  } | ConvertTo-Json -Depth 6
+  $json | Out-File -FilePath $tsconfigElectron -Encoding utf8 -Force
+  Write-Host "[tsc] wrote $tsconfigElectron"
+}
+
+# Run TypeScript compile
+try {
+  Write-Host "[tsc] running npx tsc -p $tsconfigElectron"
+  & npx tsc -p $tsconfigElectron 2>&1 | Tee-Object -FilePath (Join-Path $logsDir 'tsc.log')
+  Write-Host "[tsc] TypeScript compiled."
+} catch {
+  Write-Host "[tsc] TypeScript compile failed: $_"
+}
+
+# ---------- Start Electron (redirect logs) ----------
+Write-Header "Starting Electron (main) and redirecting logs -> $electronLog"
+
+# ensure electron log file exists and is empty
+"" | Out-File -FilePath $electronLog -Encoding utf8 -Force
+
+$electronStartCmd = "npx electron . 2>&1 | Tee-Object -FilePath `"$electronLog`""
+# Start in separate process (no new window since we want log file)
+Start-Process -FilePath pwsh -ArgumentList "-NoProfile","-Command",$electronStartCmd -WindowStyle Hidden
+Write-Host "[electron] electron started (logs going to $electronLog)."
+
+# ---------- Monitor logs and DB (tail) ----------
+Write-Header "Tailing Electron log and checking DB every 5s. Press Ctrl+C to stop."
+
+try {
+  while ($true) {
+    Start-Sleep -Seconds 5
+
+    # Tail last lines safely
+    $last = Get-LastLines -file $electronLog -n 40
+    if ($null -ne $last -and $last.Length -gt 0) {
+      $last | Select-Object -Last 10 | ForEach-Object { Write-Host "[ELOG] $_" }
+    } else {
+      Write-Host "[ELOG] (no new lines yet)"
+    }
+
+    # DB check
+    $count = Get-DB-RowCount
+    if ($null -ne $count) {
+      Write-Host "[DB] row count (ticks): $count"
+    } else {
+      if (Test-Path $dbDuck -or Test-Path $dbSqlite) {
+        Write-Host "[DB] DB file present but unable to query automatically. Check sqlite3/Node availability."
+      } else {
+        Write-Host "[DB] No DB file found yet (expected: $dbDuck or $dbSqlite)"
+      }
+    }
+  }
+} catch [System.Management.Automation.RuntimeException] {
+  Write-Host "Stopped by user or runtime error: $_"
+} catch {
+  Write-Host "Monitoring loop error: $_"
+}
